@@ -6,7 +6,9 @@
 """
 
 import os
+import html
 import time
+import secrets
 import json
 import base64
 import requests
@@ -38,6 +40,10 @@ DISCORD_WEBHOOK_URL      = os.environ.get("DISCORD_WEBHOOK_URL", "")
 CLAUDE_MODEL             = os.environ.get("CLAUDE_MODEL", "claude-sonnet-4-6")
 CACHE_DURATION           = int(os.environ.get("CACHE_DURATION", "3600"))
 PORT                     = int(os.environ.get("PORT", "8080"))
+# /admin/answer を使える管理者のメール（カンマ区切り）。未設定なら誰も使えない
+ADMIN_EMAILS             = {
+    e.strip().lower() for e in os.environ.get("ADMIN_EMAILS", "").split(",") if e.strip()
+}
 
 app.secret_key = SECRET_KEY
 
@@ -328,37 +334,114 @@ def status():
         "manual_chars": len(_manual_cache["content"]) if _manual_cache["content"] else 0,
     })
 
+# ── 管理者：未回答質問への回答フォーム ────────────────
+def is_admin(email: str) -> bool:
+    """ADMIN_EMAILS（カンマ区切り）に含まれるメールなら管理者"""
+    return bool(email) and email.strip().lower() in ADMIN_EMAILS
+
+
+def admin_required(f):
+    """ログイン済みかつ管理者のみ許可"""
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if "user_email" not in session:
+            return redirect("/")
+        if not is_admin(session["user_email"]):
+            return _admin_page(
+                "<h2>🚫 アクセス権限がありません</h2>"
+                "<p>このページは管理者のみ利用できます。</p>"
+                "<a href='/'>チャット画面に戻る</a>",
+                center=True,
+            ), 403
+        return f(*args, **kwargs)
+    return decorated
+
+
+def _admin_page(body: str, center: bool = False) -> str:
+    style = ("font-family:sans-serif;text-align:center;padding:50px" if center
+             else "font-family:sans-serif;max-width:600px;margin:50px auto;padding:20px")
+    return (f"<!DOCTYPE html><html lang='ja'><head><meta charset='utf-8'>"
+            f"<title>未回答質問への回答</title></head>"
+            f"<body style='{style}'>{body}</body></html>")
+
+
+def _csrf_token() -> str:
+    token = session.get("csrf_token")
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session["csrf_token"] = token
+    return token
+
+
+def _render_answer_form(email: str, question: str, answer: str = "", error: str = "") -> str:
+    e = html.escape
+    error_html = (f"<p style='background:#fdecea;color:#b71c1c;padding:12px;border-radius:4px'>"
+                  f"❌ {e(error)}</p>") if error else ""
+    return _admin_page(f"""
+    <h2>📝 未回答質問への回答</h2>
+    {error_html}
+    <form method='POST'>
+        <input type='hidden' name='csrf_token' value='{e(_csrf_token())}'>
+        <label>質問者メールアドレス</label><br>
+        <input type='text' name='email' value='{e(email)}' style='width:100%;padding:8px;margin:8px 0 16px'><br>
+        <label>質問内容</label><br>
+        <textarea name='question' rows='3' style='width:100%;padding:8px;margin:8px 0 16px'>{e(question)}</textarea><br>
+        <label>回答</label><br>
+        <textarea name='answer' rows='5' style='width:100%;padding:8px;margin:8px 0 16px'>{e(answer)}</textarea><br>
+        <button type='submit' style='background:#4CAF50;color:white;padding:12px 24px;border:none;cursor:pointer;font-size:16px'>送信</button>
+    </form>""")
+
+
+def send_answer_to_n8n(email: str, question: str, answer: str):
+    """n8n Webhook に回答を送信する。(成功したか, エラーメッセージ) を返す"""
+    n8n_url = os.environ.get("N8N_WEBHOOK_URL", "")
+    if not n8n_url:
+        print("[ERROR] N8N_WEBHOOK_URL が設定されていません", flush=True)
+        return False, "送信先（N8N_WEBHOOK_URL）が設定されていないため、送信できませんでした。管理者に設定を依頼してください。"
+    try:
+        resp = requests.post(n8n_url, json={
+            "email": email,
+            "question": question,
+            "answer": answer,
+        }, timeout=15)
+    except requests.RequestException as ex:
+        print(f"[ERROR] n8n 送信失敗: {ex}", flush=True)
+        return False, "送信先（n8n）に接続できませんでした。時間をおいて再度お試しください。"
+    if not resp.ok:
+        print(f"[ERROR] n8n 送信失敗: HTTP {resp.status_code} {resp.text[:500]}", flush=True)
+        return False, f"送信先（n8n）がエラーを返しました（HTTP {resp.status_code}）。時間をおいて再度お試しください。"
+    return True, ""
+
+
 @app.route("/admin/answer", methods=["GET", "POST"])
-@login_required
+@admin_required
 def admin_answer():
     if request.method == "POST":
-        email = request.form.get("email", "")
-        question = request.form.get("question", "")
-        answer = request.form.get("answer", "")
-        n8n_url = os.environ.get("N8N_WEBHOOK_URL", "")
-        if n8n_url:
-            requests.post(n8n_url, json={
-                "email": email,
-                "question": question,
-                "answer": answer
-            })
-        return """<html><body style='font-family:sans-serif;text-align:center;padding:50px'>
-        <h2>✅ 送信完了</h2><p>Google Docsへの追記とメール送信が完了しました。</p>
-        <a href='/'>チャット画面に戻る</a></body></html>"""
-    
-    email = request.args.get("email", "")
-    question = request.args.get("question", "")
-    return f"""<html><body style='font-family:sans-serif;max-width:600px;margin:50px auto;padding:20px'>
-    <h2>📝 未回答質問への回答</h2>
-    <form method='POST'>
-        <label>質問者メールアドレス</label><br>
-        <input type='text' name='email' value='{email}' style='width:100%;padding:8px;margin:8px 0 16px'><br>
-        <label>質問内容</label><br>
-        <textarea name='question' rows='3' style='width:100%;padding:8px;margin:8px 0 16px'>{question}</textarea><br>
-        <label>回答</label><br>
-        <textarea name='answer' rows='5' style='width:100%;padding:8px;margin:8px 0 16px'></textarea><br>
-        <button type='submit' style='background:#4CAF50;color:white;padding:12px 24px;border:none;cursor:pointer;font-size:16px'>送信</button>
-    </form></body></html>"""
+        email = request.form.get("email", "").strip()
+        question = request.form.get("question", "").strip()
+        answer = request.form.get("answer", "").strip()
+
+        sent_token = request.form.get("csrf_token", "")
+        if not sent_token or not secrets.compare_digest(sent_token, session.get("csrf_token", "")):
+            return _render_answer_form(email, question, answer,
+                                       "フォームの有効期限が切れました。もう一度送信してください。"), 400
+        if not email or not question or not answer:
+            return _render_answer_form(email, question, answer,
+                                       "メールアドレス・質問内容・回答をすべて入力してください。"), 400
+
+        ok, error = send_answer_to_n8n(email, question, answer)
+        if not ok:
+            return _render_answer_form(email, question, answer, error), 502
+
+        return _admin_page(
+            "<h2>✅ 送信完了</h2><p>回答を送信しました。Google Docsへの追記とメール送信は n8n 側で処理されます。</p>"
+            "<a href='/'>チャット画面に戻る</a>",
+            center=True,
+        )
+
+    return _render_answer_form(request.args.get("email", ""), request.args.get("question", ""))
+
+
 if __name__ == "__main__":
     print(f"[INFO] Starting on port {PORT}", flush=True)
     app.run(host="0.0.0.0", port=PORT, debug=False)
