@@ -389,7 +389,11 @@
     try {
       const res  = await fetch("/status");
       const data = await res.json();
-      setStatus("ready", `モデル: ${data.model}　マニュアル: ${data.manual_chars.toLocaleString()} 文字`);
+      if (data.manual_error) {
+        setStatus("error", data.manual_error);
+      } else {
+        setStatus("ready", `モデル: ${data.model}　マニュアル: ${data.manual_chars.toLocaleString()} 文字`);
+      }
     } catch {
       setStatus("error", "サーバーに接続できません。");
     }
@@ -441,7 +445,7 @@
     try {
       const res  = await fetch(`${API_BASE}/refresh-manual`, { method: "POST" });
       const data = await res.json();
-      setStatus("ready", data.message);
+      setStatus(data.status === "ok" ? "ready" : "error", data.message);
     } catch {
       setStatus("error", "マニュアルの更新に失敗しました");
     }

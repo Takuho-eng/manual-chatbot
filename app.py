@@ -173,6 +173,36 @@ def notify_discord(email: str, question: str):
 
 
 # ── Google Docs：マニュアル取得 ────────────────────
+def _extract_text(elements) -> list:
+    """段落・表・目次の中の文字を再帰的に集める"""
+    lines = []
+    for block in elements:
+        if "paragraph" in block:
+            for el in block["paragraph"].get("elements", []):
+                if "textRun" in el:
+                    lines.append(el["textRun"]["content"])
+        elif "table" in block:
+            for row in block["table"].get("tableRows", []):
+                cells = []
+                for cell in row.get("tableCells", []):
+                    cells.append("".join(_extract_text(cell.get("content", []))).strip())
+                lines.append(" | ".join(cells) + "\n")
+        elif "tableOfContents" in block:
+            lines.extend(_extract_text(block["tableOfContents"].get("content", [])))
+    return lines
+
+
+def _describe_doc_error(e: Exception) -> str:
+    status = getattr(getattr(e, "resp", None), "status", None)
+    if status == 404:
+        return "ドキュメントが見つかりません。GOOGLE_DOC_ID を確認してください"
+    if status == 403:
+        return "ドキュメントへのアクセス権がありません。サービスアカウントに閲覧権限を共有してください"
+    if status == 400:
+        return "Google ドキュメント形式ではない可能性があります（Word/PDF は Google ドキュメントに変換してください）"
+    return str(e)
+
+
 def get_manual_content() -> str:
     current_time = time.time()
     if (
@@ -180,23 +210,28 @@ def get_manual_content() -> str:
         and (current_time - _manual_cache["last_updated"]) < CACHE_DURATION
     ):
         return _manual_cache["content"]
+    if not GOOGLE_DOC_ID:
+        msg = "[ERROR] マニュアル取得失敗: 環境変数 GOOGLE_DOC_ID が設定されていません"
+        print(msg, flush=True)
+        return msg
     try:
         creds = _build_service_credentials()
         service = build("docs", "v1", credentials=creds)
         doc = service.documents().get(documentId=GOOGLE_DOC_ID).execute()
-        lines = []
-        for block in doc.get("body", {}).get("content", []):
-            if "paragraph" in block:
-                for el in block["paragraph"].get("elements", []):
-                    if "textRun" in el:
-                        lines.append(el["textRun"]["content"])
-        content = "".join(lines)
+        content = "".join(_extract_text(doc.get("body", {}).get("content", [])))
+        if not content.strip():
+            msg = (f"[ERROR] マニュアル取得失敗: ドキュメント「{doc.get('title', '')}」は読めましたが、"
+                   "本文に文字がありません（画像だけ等）")
+            print(msg, flush=True)
+            return msg
         _manual_cache["content"] = content
         _manual_cache["last_updated"] = current_time
-        print(f"[INFO] マニュアル取得完了 ({len(content)} 文字)", flush=True)
+        print(f"[INFO] マニュアル取得完了「{doc.get('title', '')}」({len(content)} 文字)", flush=True)
         return content
     except Exception as e:
-        return f"[ERROR] マニュアル取得失敗: {e}"
+        msg = f"[ERROR] マニュアル取得失敗: {_describe_doc_error(e)}"
+        print(f"{msg} / {e!r}", flush=True)
+        return msg
 
 
 # ── ログイン必須デコレーター ──────────────────────
@@ -275,6 +310,8 @@ def chat():
         return jsonify({"error": "CLAUDE_API_KEY が設定されていません"}), 500
 
     manual_content = get_manual_content()
+    if manual_content.startswith("[ERROR]"):
+        return jsonify({"error": manual_content}), 500
     system_prompt = f"""あなたはマニュアルに基づいて質問に答えるサポートアシスタントです。
 
 ルール：
@@ -320,18 +357,22 @@ def refresh_manual():
     _manual_cache["content"] = None
     _manual_cache["last_updated"] = 0
     content = get_manual_content()
-    char_count = len(content) if not content.startswith("[ERROR]") else 0
-    return jsonify({"status": "ok" if char_count > 0 else "error",
-                    "message": f"マニュアルを更新しました ({char_count} 文字)"})
+    if content.startswith("[ERROR]"):
+        return jsonify({"status": "error", "message": content})
+    return jsonify({"status": "ok",
+                    "message": f"マニュアルを更新しました ({len(content):,} 文字)"})
 
 
 @app.route("/status", methods=["GET"])
 def status():
+    content = get_manual_content()   # キャッシュが空なら取得する（起動直後の 0 文字表示を防ぐ）
+    error = content if content.startswith("[ERROR]") else None
     return jsonify({
         "server": "running",
         "model": CLAUDE_MODEL,
         "manual_cached": _manual_cache["content"] is not None,
-        "manual_chars": len(_manual_cache["content"]) if _manual_cache["content"] else 0,
+        "manual_chars": 0 if error else len(content),
+        "manual_error": error,
     })
 
 # ── 管理者：未回答質問への回答フォーム ────────────────
